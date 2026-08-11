@@ -1,0 +1,1232 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage[hidelinks,colorlinks=true,linkcolor=blue!55!black,
+            urlcolor=blue!55!black,citecolor=blue!55!black]{hyperref}
+
+\definecolor{codebg}{gray}{0.96}
+\definecolor{kw}{rgb}{0.10,0.35,0.65}
+\definecolor{cm}{rgb}{0.35,0.50,0.35}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  backgroundcolor=\color{codebg},
+  keywordstyle=\color{kw}\bfseries,
+  commentstyle=\color{cm}\itshape,
+  breaklines=true,
+  frame=single,
+  framerule=0pt,
+  xleftmargin=6pt,
+  framexleftmargin=6pt,
+  showstringspaces=false,
+  columns=fullflexible,
+}
+\lstdefinestyle{sh}{language=bash,morekeywords={curvnet,cmake}}
+\lstdefinestyle{cpp}{language=C++}
+
+\newcommand{\Ep}{\ensuremath{\mathcal{E}_p}}
+\newcommand{\COm}{\ensuremath{\mathcal{C}_\Omega}}
+\newcommand{\Sm}{\ensuremath{\mathcal{S}_m}}
+\newcommand{\Cvbf}{\ensuremath{\mathcal{C}_{\mathrm{VBF}}}}
+\newcommand{\Hier}{\ensuremath{\mathcal{H}}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+
+\title{\textbf{CurvNet}\\[2mm]
+\large A Curvature-Aware Concurrent Deep Neural Network on Apple Metal,\\
+benchmarked against a deep network and gradient-boosted decision trees,\\
+for VBF Higgs classification and discovery significance\\[2mm]
+\normalsize Design note and user manual}
+\author{}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+CurvNet is a self-contained C\texttt{++}17 package that trains a product-manifold
+(Euclidean $\times$ hyperbolic $\times$ spherical) neural network to separate
+vector-boson-fusion Higgs production from its backgrounds in the
+$H\to ZZ\to 4\ell$ channel, and converts the trained score into an Asimov
+discovery significance. Data access is ROOT; all network mathematics --- forward,
+backward and the optimiser --- runs in hand-written Metal compute kernels on the
+GPU of an Apple-silicon Mac. Concurrency is exploited at three independent
+levels: sharded multi-threaded ntuple ingestion, a producer/consumer batch
+staging pipeline, and concurrent GPU dispatch of the three geometrically
+independent manifold branches. Every analytic gradient is verified against
+central finite differences (worst relative error $1.5\times10^{-3}$).
+
+To place the geometric architecture in context, the same package trains a deep
+product-manifold network and a histogram-based gradient-boosted tree ensemble,
+also written in Metal, on identical features, identical splits and the same
+device. All inputs are mapped onto the product manifold before any model sees
+them, so the comparison is one of method rather than of representation. Two flat
+networks are retained as ablation controls. All five classifiers land within
+$0.0006$ in AUC-ROC on a held-out test split of the $998{,}143$-event $4\mu$
+dataset; the boosted trees reach that in $9.7$~s against $98$--$155$~s for the
+networks and $136$~s for the same ensemble in TMVA. Applying the manifold
+embedding to the inputs is measured to \emph{cost} $\approx0.0014$ in AUC-ROC for
+both a network and a tree ensemble, and the mechanism is identified. This note
+documents the motivation, the physics inputs, the shared embedding, the
+architectures, the training protocol, the software design, the benchmark results,
+and the complete command-line interface.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%======================================================================
+\section{Motivation: why this package exists}
+%======================================================================
+
+\subsection{The physics problem}
+
+Vector boson fusion, $pp \to H + 2j \to ZZ^* + 2j \to 4\ell + 2j$, is the second
+largest Higgs production mode and the one most directly sensitive to the $HVV$
+coupling structure. Its experimental signature --- two forward, widely separated
+jets with a central four-lepton system and suppressed hadronic activity between
+them --- is distinctive but rare. In the sample studied here VBF constitutes
+$2.49\%$ of events, against a background dominated by continuum $ZZ\to4\ell$
+production and by gluon-fusion Higgs production that differs from the signal
+\emph{only} in its jet topology.
+
+Conventional analyses cut on the two canonical VBF discriminants, the dijet
+invariant mass $m_{jj}$ and the rapidity gap $\Delta\eta_{jj}$. These are
+powerful but they treat each observable as an independent coordinate of a flat
+Euclidean space, discarding the correlation structure that the production
+mechanism actually imprints on the final state.
+
+\subsection{The methodological question}
+
+The reference study\footnote{A.~Muhammad, \emph{Curvature-Aware Deep Learning for
+Vector Boson Fusion: Differential Geometry, Physics-Inspired Features, and
+Quantum Method Limitations}.} makes a specific claim: that collision events are
+better described as points on a \emph{curved} statistical manifold, with a metric
+induced by the Fisher information, than as points in $\mathbb{R}^n$; and that a
+network whose hidden layers respect that curvature will discriminate better than
+a flat one. It reports a $+0.31\%$ AUC gain from a product-manifold architecture
+and a further $+0.24\%$ from physics-inspired attention.
+
+Gains of this size are small enough that the answer depends entirely on
+implementation details --- how the data are preprocessed, where normalisation
+sits relative to the manifold maps, whether the gradients are actually correct.
+The purpose of this package is to make that claim \textbf{independently
+testable}: a from-scratch implementation in which every one of those decisions is
+explicit, every gradient is verified, and the Euclidean baseline is one
+command-line flag away, so that the geometric contribution can be isolated rather
+than assumed.
+
+\subsection{Why C\texttt{++}, ROOT, and Metal}
+
+\begin{description}[leftmargin=1.6em,style=nextline]
+\item[Why C\texttt{++} and ROOT.] The inputs are ROOT ntuples of order gigabytes.
+  Reading them natively removes the serialisation boundary that a Python
+  pipeline imposes, and keeps the analysis in the same language and object model
+  as the rest of the workflow. The whole dataset is ingested in a few seconds.
+\item[Why the GPU.] Training is a dense-linear-algebra problem. An Apple-silicon
+  GPU is idle during a typical analysis and provides substantial throughput at no
+  extra hardware cost.
+\item[Why hand-written Metal rather than a framework.] The curvature-aware layers
+  are the scientific content of the architecture. Expressing them through a
+  framework's autodiff would hide exactly the mathematics under test. Writing the
+  projections and their analytic adjoints explicitly --- and then verifying them
+  numerically --- makes the geometry auditable. It also removes every external
+  dependency: the package needs only ROOT and the operating system.
+\item[Why concurrency matters here.] It is not decoration. The three manifold
+  branches are genuinely independent until they are concatenated, which is a
+  property of the architecture, not of the implementation; the code exposes that
+  independence to the GPU scheduler. Ingestion and batch staging are separately
+  parallel because they are I/O- and memory-bound rather than compute-bound.
+\end{description}
+
+%======================================================================
+\section{Dataset and input features}
+%======================================================================
+
+\subsection{Samples}
+
+The samples are the ML\_INFN reduced ntuples, tree
+\code{HZZ4LeptonsAnalysisReduced}. The reference study's event counts are
+reproduced exactly by the $4\mu$ channel with $t\bar{t}H$ excluded
+(Table~\ref{tab:samples}); this is the package default.
+
+\begin{table}[h]
+\centering
+\caption{Event counts, $4\mu$ channel. The $4e$ channel (595{,}376 entries) is
+selectable with \code{-{}-channel 4e}, and $t\bar t H$ with \code{-{}-with-tth}.}
+\label{tab:samples}
+\begin{tabular}{llrr}
+\toprule
+Process & Role & Entries & Fraction \\
+\midrule
+VBF $H\to ZZ\to4\ell$   & signal     & 24{,}867  & 2.49\% \\
+ggH $H\to ZZ\to4\ell$   & background & 134{,}682 & 13.49\% \\
+$ZZ\to4\ell$            & background & 817{,}660 & 81.92\% \\
+$WH$ $H\to ZZ\to4\ell$  & background & 20{,}934  & 2.10\% \\
+\midrule
+\textbf{Total}          &            & \textbf{998{,}143} & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The 23 kinematic observables}
+
+Each event is represented by the four-lepton and dijet kinematics:
+\begin{equation}
+\mathcal{J} = \bigl\{\,
+\underbrace{m_{jj},\ \Delta\eta_{jj}}_{\text{dijet}},\
+\underbrace{m_{4\ell},\ m_{Z_1},\ m_{Z_2}}_{\text{four-lepton system}},\
+\underbrace{(p_T,\eta,\phi)_{\ell_{1\ldots4}}}_{12},\
+\underbrace{(p_T,\eta,\phi)_{j_{1,2}}}_{6}
+\,\bigr\},
+\end{equation}
+giving $23$ features, listed in ntuple order in Table~\ref{tab:feats}.
+
+\begin{table}[h]
+\centering
+\caption{The complete input vector, in the order the network sees it. Indices
+0--22 are the conventional kinematics, 23--27 the engineered observables of
+Sec.~2.4, and 28--29 the jet-validity flags added by the default sentinel policy.}
+\label{tab:feats}
+\small
+\begin{tabular}{clll}
+\toprule
+Index & Name & ROOT branch & Meaning \\
+\midrule
+0  & \code{massjj}  & \code{f\_massjj}  & dijet invariant mass $m_{jj}$ \\
+1  & \code{deltajj} & \code{f\_deltajj} & dijet rapidity gap $\Delta\eta_{jj}$ \\
+2  & \code{mass4l}  & \code{f\_mass4l}  & four-lepton invariant mass \\
+3  & \code{Z1mass}  & \code{f\_Z1mass}  & leading $Z$ candidate mass \\
+4  & \code{Z2mass}  & \code{f\_Z2mass}  & subleading $Z$ candidate mass \\
+5--7   & \code{l1\_pt/eta/phi} & \code{f\_lept1\_*} & leading lepton \\
+8--10  & \code{l2\_pt/eta/phi} & \code{f\_lept2\_*} & second lepton \\
+11--13 & \code{l3\_pt/eta/phi} & \code{f\_lept3\_*} & third lepton \\
+14--16 & \code{l4\_pt/eta/phi} & \code{f\_lept4\_*} & fourth lepton \\
+17--19 & \code{j1\_pt/eta/phi} & \code{f\_jet1\_*}  & leading jet \\
+20--22 & \code{j2\_pt/eta/phi} & \code{f\_jet2\_*}  & subleading jet \\
+\midrule
+23 & \code{QI\_Ep}     & derived & momentum entanglement \Ep \\
+24 & \code{QI\_COmega} & derived & angular coherence \COm \\
+25 & \code{QI\_Sm}     & derived & mass superposition \Sm \\
+26 & \code{QI\_CVBF}   & derived & VBF coherence \Cvbf \\
+27 & \code{QI\_Hier}   & derived & hierarchy measure \Hier \\
+\midrule
+28 & \code{has\_jet1}  & derived & leading jet reconstructed \\
+29 & \code{has\_jet2}  & derived & subleading jet reconstructed \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Sentinel values: a preprocessing issue with physics consequences}
+\label{sec:sentinel}
+
+Jet variables carry the value $-999$ when the jet does not exist. This is not a
+rare edge case:
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+Sample & $m_{jj}=-999$ & Fraction \\
+\midrule
+VBF (signal)     & 10{,}607\,/\,24{,}867  & 43\% \\
+$ZZ$ (background)& 736{,}652\,/\,817{,}660 & \textbf{90\%} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Passing $-999$ through to the network has three distinct harmful effects:
+\begin{enumerate}[leftmargin=1.8em]
+\item It destroys the standardisation of $m_{jj}$, $\Delta\eta_{jj}$ and the jet
+  kinematics --- the mean of $m_{jj}$ over the $ZZ$ sample is $-877$~GeV, so the
+  fitted scale describes the sentinel population, not the physics.
+\item It hands the network a trivial ``does a dijet exist'' shortcut disguised as
+  a mass measurement, which inflates the apparent discriminating power of a
+  \emph{mass} variable.
+\item It corrupts the engineered observables. Since $\tanh(-999/500)\to-1$, the
+  VBF-coherence feature \Cvbf{} of Eq.~\eqref{eq:cvbf} evaluates to a large
+  \emph{positive} value for events containing no jets at all --- the opposite of
+  its intended meaning.
+\end{enumerate}
+
+CurvNet's default policy (\code{-{}-sentinel indicator}) sets sentinel jet
+quantities to zero, sets \Cvbf{} and the TeV scale of \Hier{} to zero (no dijet
+$\Rightarrow$ no VBF topology, which is the physically correct statement), and
+appends two explicit boolean features \code{has\_jet1}, \code{has\_jet2}. The
+jet-multiplicity information is retained --- it is genuinely discriminating ---
+but represented honestly rather than leaking through a mass variable.
+\code{-{}-sentinel raw} restores the original behaviour for comparison.
+
+The input dimension is therefore $23+5+2 = \mathbf{30}$ by default.
+
+\subsection{The five physics-inspired observables}
+
+Five engineered observables translate quantum-field-theoretic structure into
+classical event-level quantities. All are implemented directly from the published
+equations. With $\epsilon = 10^{-8}$ throughout:
+
+\paragraph{Momentum entanglement \Ep.}
+With normalised lepton momentum fractions
+$\bar p_{T,j} = p_{T,j}/(\sum_k p_{T,k}+\epsilon)$,
+\begin{equation}
+H = -\frac{1}{\log 4}\sum_{j=1}^{4}\bar p_{T,j}\log(\bar p_{T,j}+\epsilon),
+\qquad
+C = \frac{1}{6}\sum_{j<k}\frac{p_{T,j}\,p_{T,k}}{(\sum_\ell p_{T,\ell})^2},
+\end{equation}
+\begin{equation}
+\Ep = 0.7\,H + 0.3\tanh(10\,C).
+\end{equation}
+
+\paragraph{Angular coherence \COm.}
+With $\Delta\phi_{jk}$ the periodic azimuthal distance and
+$d_{jk}=\sqrt{\Delta\phi_{jk}^2+\Delta\eta_{jk}^2}$,
+\begin{equation}
+I_{jk} = \cos(d_{jk})\,e^{-d_{jk}/2},
+\qquad
+\COm = \tfrac{1}{2}\Bigl(\tfrac{1}{6}\textstyle\sum_{j<k} I_{jk} + 1\Bigr).
+\end{equation}
+
+\paragraph{Mass superposition \Sm.}
+With $m_Z=91.2$, $\sigma_Z=2.5$, $m_H=125$, $\sigma_H=4$~GeV,
+\begin{equation}
+\Sm = 0.4\,R_H + 0.3\,R_Z + 0.2\,R_{Z'} + 0.1\,|I|,
+\end{equation}
+where $R_X=\exp[-(m_{4\ell}-m_X)^2/2\sigma_X^2]$, $R_{Z'}$ uses $2\sigma_Z$, and
+$I=\cos[2\pi(m_{4\ell}-m_H)/10]$.
+
+\paragraph{VBF coherence \Cvbf.}
+With $M=\tanh(m_{jj}/500)$, $R=\tanh(|\Delta\eta_{jj}|/4)$, momentum balance
+$B=\min(p_{T,j_1},p_{T,j_2})/[\max(p_{T,j_1},p_{T,j_2})+\epsilon]$,
+$\Phi=\pi(\eta_{j_1}+\eta_{j_2})/5$ and $A=\cos\Phi\cdot B$,
+\begin{equation}
+\Cvbf = M\cdot R\cdot(0.8 + 0.2A).
+\label{eq:cvbf}
+\end{equation}
+
+\paragraph{Hierarchy measure \Hier.}
+With $E_{\mathrm{TeV}}=m_{jj}/1000$, $E_{\mathrm{GeV}}=m_{4\ell}/100$,
+$E_{\mathrm{sub}}=\langle p_T\rangle_\ell/50$,
+$r_1=\log(E_{\mathrm{TeV}}/(E_{\mathrm{GeV}}+\epsilon)+1)$,
+$r_2=\log(E_{\mathrm{GeV}}/(E_{\mathrm{sub}}+\epsilon)+1)$, and with
+$\sigma_\eta$ the lepton pseudorapidity dispersion and $N_{\rm clusters}$ the
+occupancy of eight $\eta$ bins across $|\eta|<2.5$,
+\begin{equation}
+\Hier = 0.6\underbrace{\frac{N_{\rm clusters}}{8}e^{-\sigma_\eta/2}}_{H_S}
+      + 0.4\underbrace{\frac{r_1+r_2}{10}}_{H_E}.
+\end{equation}
+
+\subsection{Validation against the reference study}
+
+Running \code{curvnet features} reproduces the published per-feature statistics
+closely for \COm, \Sm{} and \Hier{} (Table~\ref{tab:qivalid}). Two discrepancies
+are worth recording.
+
+\begin{table}[h]
+\centering
+\caption{Engineered-observable means, signal / background, compared with the
+reference study's Table~III.}
+\label{tab:qivalid}
+\begin{tabular}{lccc}
+\toprule
+Feature & This work (sig/bkg) & Reference (sig/bkg) & Agreement \\
+\midrule
+\COm  & 0.533 / 0.494 & 0.533 / 0.474 & good \\
+\Sm   & 0.423 / 0.311 & 0.425 / 0.202 & signal exact \\
+\Hier & 0.207 / 0.203 & 0.208 / 0.209 & good \\
+\Ep   & 0.749 / 0.776 & 0.166 / 0.172 & see text \\
+\Cvbf & 0.278 / 0.028 & 0.393 / 0.168 & see text \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}[leftmargin=1.6em]
+\item \textbf{\Ep{}} evaluates to $\approx0.75$ here against a quoted mean of
+  $0.171$. Since $\Ep = 0.7H + 0.3\tanh(10C)$ with the normalised Shannon entropy
+  $H\in[0,1]$, and four-lepton events sit at $H\approx0.87$, a mean of $0.171$ is
+  not reachable from the published equation. This implementation follows the
+  equation as printed.
+\item \textbf{\Cvbf{}} differs on the background because of the sentinel issue of
+  Sec.~\ref{sec:sentinel}: with $m_{jj}=-999$ the published form returns
+  $\approx+0.77$ for jetless events, raising the background mean artificially.
+\item The reference Table~III column labelled ``Separation $S$'' is numerically
+  just $|\mu_s-\mu_b|$, not the normalised ratio its Eq.~(29) defines. The
+  \code{features} mode prints the normalised ratio, which is why its numbers are
+  larger.
+\end{itemize}
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\textwidth]{../plots/curvnet_features.png}
+\caption{Input-feature distributions on the training split, VBF signal (red) and
+total background (blue), each normalised to unit area and de-standardised to
+physical units. Ranges are clipped at the 0.5th and 99.5th percentiles. The
+dijet variables, \Cvbf{} and the jet-validity flags carry most of the separation;
+the lepton angular variables carry almost none individually. Continuous
+distributions are drawn with one pass of ROOT's 353QH twice-smoothing kernel for
+display; the discrete flags and the sentinel spike at zero are left unsmoothed,
+since smoothing a genuinely discrete distribution would misrepresent it.}
+\label{fig:features}
+\end{figure}
+
+%======================================================================
+\section{The shared curvature-aware embedding}
+\label{sec:embed}
+%======================================================================
+
+A comparison between a geometric network and a boosted tree is only a comparison
+of \emph{method} if both see the same inputs. CurvNet therefore applies the
+product-manifold map to the feature vector itself, before any model is trained,
+so that trees and networks alike operate on curvature-aware coordinates.
+
+The partition is physics-motivated rather than arbitrary (Fig.~\ref{fig:geometry}):
+
+\begin{center}
+\begin{tabular}{llp{7.4cm}}
+\toprule
+Block & Members & Rationale \\
+\midrule
+spherical, $\kappa_S=+1$   & 13 & all $\eta$ and $\phi$, and $\Delta\eta_{jj}$: directions on a sphere, where only relative orientation is meaningful \\
+hyperbolic, $\kappa_H=-1.5$ & 10 & all $p_T$ and the four masses: scales spanning TeV to GeV multiplicatively \\
+Euclidean, $\kappa=0$      & 7  & the engineered observables and the jet-validity flags: already bounded and additive \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Each block is mapped by exactly the projections the network layers use,
+Eqs.~\eqref{eq:hyp}--\eqref{eq:sph}, driven through the same GPU kernels rather
+than a second CPU implementation that could drift from them. The transform is
+applied after standardisation and before any split-dependent fitting, so it
+introduces no leakage. \code{-{}-no-embed} disables it, which is how
+Sec.~\ref{sec:embedablation} measures what it costs.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{../plots/curvnet_geometry.png}
+\caption{The shared feature embedding. Every classifier in this note --- the
+shallow manifold network, the deep manifold network and the boosted trees ---
+receives these coordinates.}
+\label{fig:geometry}
+\end{figure}
+
+%======================================================================
+\section{Architecture}
+%======================================================================
+
+\subsection{The product manifold}
+
+The feature space is decomposed as
+\begin{equation}
+\mathcal{M} = \mathcal{E}^{d_E}\times\mathcal{H}^{d_H}\times\mathcal{S}^{d_S},
+\qquad
+ds^2 = ds_E^2 + ds_H^2 + ds_S^2,
+\end{equation}
+with a flat component for additive relations, a hyperbolic component
+($\kappa_H=-1.5$) for the multiplicative energy hierarchies spanning TeV dijet
+masses to GeV resonances, and a spherical component ($\kappa_S=+1.0$) for angular
+correlations.
+
+Each hidden layer partitions its output into the three blocks, each fed by its
+own weight rows. Writing $s = 1/\sqrt{|\kappa_H|}-\varepsilon$ for the
+Poincar\'e-ball radius, the projections are
+\begin{align}
+\mathcal{P}_H(\bm z) &= \tanh\!\Bigl(\frac{2\|\bm z\|}{s}\Bigr)\,
+                        \frac{s\,\bm z}{\|\bm z\|},
+\label{eq:hyp}\\[1mm]
+\mathcal{P}_S(\bm z) &= \frac{\bm z}{\|\bm z\|}.
+\label{eq:sph}
+\end{align}
+
+The full layer, as implemented, is
+\begin{equation}
+\begin{aligned}
+\bm z &= \bm W_E\bm x \oplus \bm W_H\bm x \oplus \bm W_S\bm x + \bm b, \\
+\bm z &\leftarrow \bm z + \tanh(\bm W_e\bm x)\cdot\lambda_l\cdot q_{\rm enh}, \\
+\bm z &\leftarrow \mathrm{BatchNorm}(\bm z), \\
+\bm a &= \mathrm{ReLU}(\bm z_E)\oplus\mathcal{P}_H(\bm z_H)\oplus\mathcal{P}_S(\bm z_S), \\
+\bm a_E &\leftarrow \mathrm{Dropout}(\bm a_E).
+\end{aligned}
+\label{eq:layer}
+\end{equation}
+
+Default widths are $[24,28,16]$ then $[16,16,16]$, output $48\to1$, for
+\textbf{11{,}010} parameters. Figure~\ref{fig:network} shows the trained network.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{../plots/curvnet_network.png}
+\caption{Trained architecture. Node colour encodes the manifold block; synapse
+colour encodes the sign and width the magnitude of the trained weight (strongest
+10\% shown). The Euclidean block dominates the connections into the output.}
+\label{fig:network}
+\end{figure}
+
+\subsection{Benchmark architectures}
+\label{sec:benchmarks}
+
+A geometric architecture is only interesting if it is measured against what a
+practitioner would otherwise reach for. The package therefore trains four
+classifiers on \emph{identical} features, splits, standardisation and class
+weights, so that any difference is attributable to the model rather than to the
+pipeline.
+
+\begin{center}
+\begin{tabular}{llp{7.0cm}}
+\toprule
+Model & Flag & Description \\
+\midrule
+QE-PM      & \code{-{}-arch qe-pm}     & product manifold with physics-inspired attention (the full model) \\
+PM         & \code{-{}-arch pm}        & product manifold, attention disabled \\
+Euclidean  & \code{-{}-arch euclidean} & flat network, widths matched to the manifold model (68, 48) \\
+Deep NN    & \code{-{}-arch dnn}       & conventional deep network, 128-64-32-16, flat \\
+GBDT       & mode \code{bdt}           & TMVA gradient-boosted trees, Friedman boosting \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Arbitrary geometries are also reachable directly: \code{-{}-layers 128,64,32}
+builds a flat network of those widths, and \code{-{}-layers 24:28:16,16:16:16}
+specifies the Euclidean:hyperbolic:spherical split of each layer explicitly.
+
+\paragraph{The boosted-tree reference.}
+Boosted decision trees remain the default multivariate tool in collider physics,
+and any claim that a geometric deep network is worth its complexity has to be
+made against them rather than only against a flat network. CurvNet books TMVA's
+\code{BDT} method with \code{BoostType=Grad} --- Friedman gradient boosting,
+i.e.\ a GBDT rather than AdaBoost --- with 400 trees of depth 3, shrinkage 0.10,
+bagged at 50\%, and a minimum node size of 2.5\%. These are configurable through
+\code{-{}-trees}, \code{-{}-depth} and \code{-{}-shrinkage}.
+
+Two details make the comparison fair. The BDT is fed the training split through
+TMVA's manual-event interface, so it sees exactly the same events as the
+networks; TMVA's own ``test'' sample --- which it uses for its internal
+overtraining monitor --- is given the \emph{validation} split, leaving the test
+split untouched until the trained model is applied through a \code{TMVA::Reader}.
+And because gradient boosting emits $2/(1+e^{-2F})-1 \in (-1,1)$, the output is
+mapped affinely onto $(0,1)$, which makes it directly comparable with the
+networks' sigmoid without distorting any ranking-based metric.
+
+\subsection{Gradient-boosted decision trees on the GPU}
+\label{sec:gbdt}
+
+Boosted decision trees remain the default multivariate tool in collider physics,
+so a geometric deep network has to be measured against them and not only against
+a flat network. To keep the comparison on one footing --- same features, same
+splits, same device --- CurvNet implements histogram-based gradient boosting
+directly in Metal rather than delegating to a CPU library.
+
+Features are pre-binned into 64 quantile bins fitted on the training split, so
+the whole boosting loop is histogram arithmetic and the data are never re-sorted.
+Per tree, and per level of that tree:
+
+\begin{enumerate}[leftmargin=1.8em]
+\item \code{bdt\_grad} computes the logistic gradient and hessian, carrying the
+  same class weights the networks use;
+\item \code{bdt\_hist} accumulates $(\sum g, \sum h, n)$ per (node, feature, bin)
+  with device atomics --- one thread per (event, feature) pair;
+\item the best split per node is chosen on the CPU from those histograms, which
+  at $2^d\times30\times64$ entries is negligible work, using the standard
+  regularised gain
+  $\tfrac12[\,G_L^2/(H_L+\lambda) + G_R^2/(H_R+\lambda) - G^2/(H+\lambda)\,]$;
+\item \code{bdt\_partition} pushes every active event to its child.
+\end{enumerate}
+
+Leaf values are $-G/(H+\lambda)$ scaled by the shrinkage, rows are subsampled per
+tree, and the ensemble is truncated at its validation optimum. Scoring is a
+single kernel that walks the flattened forest.
+
+Two independent checks support the implementation. On a 30{,}000-event subset it
+reaches AUC-ROC $0.8907$ against TMVA's $0.8897$ on the identical subset and
+hyperparameters; on the full dataset it reaches $0.9715$ against TMVA's $0.9714$.
+It does so in $9$~s rather than $136$~s. TMVA remains available as
+\code{curvnet bdt-tmva} precisely so that this cross-check can be repeated.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{../plots/gbdt_method_bdt.png}
+\caption{The tree method visualised. Top: the first two trees of the trained
+ensemble, with split variables and thresholds at each node and leaf values shaded
+by sign (red raises the score, blue lowers it); grey nodes could not be split.
+Bottom left: share of total split gain per feature. Bottom right: validation
+AUC against ensemble size, which is what the truncation uses.}
+\label{fig:gbdtmethod}
+\end{figure}
+
+\subsection{Two deliberate departures from the reference text}
+\label{sec:departures}
+
+The reference specifies batch normalisation and dropout but not where they sit
+relative to the manifold maps. The two readings are not equivalent, and one of
+them destroys the geometry.
+
+\begin{enumerate}[leftmargin=1.8em]
+\item \textbf{Normalisation precedes projection.} Batch normalisation rescales
+  each column across the batch. Applied \emph{after} the spherical map it would
+  immediately break the unit-norm constraint that the map exists to impose, and
+  would push hyperbolic points back outside the Poincar\'e ball. Normalising in
+  the ambient (tangent) space and then mapping onto the manifold keeps every
+  layer output genuinely on $\mathcal{M}$. A measurable consequence: the bias
+  $\bm b$ immediately preceding batch normalisation becomes mathematically
+  redundant, and the gradient check confirms $\partial L/\partial\bm b_0 = 0$ to
+  $10^{-9}$.
+\item \textbf{ReLU and dropout act on the Euclidean block only.} Rectifying a
+  point on a sphere collapses it into the positive orthant; zeroing coordinates
+  of a unit vector de-normalises it. The curved blocks take their nonlinearity
+  from the projections themselves, which is what makes them curvature-aware.
+\end{enumerate}
+
+\subsection{Physics-inspired attention}
+
+The five engineered observables enter the network as ordinary inputs and
+additionally drive a learnable gate. With $\bm\theta\in\mathbb{R}^5$ trainable
+and fixed gates $\bm g=(1.0,1.0,0.5,2.0,1.0)$,
+\begin{equation}
+\bm\alpha = \mathrm{softmax}(0.5\,\bm\theta),
+\qquad
+q_{\rm enh} = \sum_{i=1}^{5}\alpha_i\,g_i\,q_i,
+\qquad
+\lambda_l = \lambda_0\,(0.5)^l ,
+\end{equation}
+with $\lambda_0=0.005$. The enhancement is routed at full strength to the
+hyperbolic block, at $\times0.1$ to the spherical block, and not at all to the
+Euclidean block.
+
+%======================================================================
+\section{Training protocol}
+%======================================================================
+
+\subsection{Splitting}
+
+The dataset is split \textbf{three ways}, stratified so that the $2.49\%$ signal
+fraction is identical in every part:
+
+\begin{center}
+\begin{tabular}{llrl}
+\toprule
+Split & Fraction & Events & Role \\
+\midrule
+train      & 60\% & 598{,}887 & gradient updates \\
+validation & 15\% & 149{,}721 & early stopping and model selection \\
+test       & 25\% & 249{,}535 & evaluated once, on the selected model \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+This matters. Selecting the epoch on the same split that is then quoted as the
+result biases that number optimistically, because the maximum of a noisy
+quantity over $\sim100$ epochs is not an unbiased estimate of its value. The
+reference protocol monitors test AUC for early stopping; CurvNet monitors
+validation AUC and touches the test split exactly once. The difference is
+visible in the output --- the reported test AUC sits slightly \emph{below} the
+validation AUC that selected the model, which is the expected behaviour of an
+honest held-out estimate.
+
+\subsection{Standardisation}
+
+Feature means and standard deviations are fitted on the \emph{training split
+only} and then applied to all three, so no test information reaches the model
+through preprocessing. The engineered observables are additionally retained in
+raw form, because the attention gate is defined on their natural $[0,1]$ scale.
+
+\subsection{Optimisation}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Optimiser & AdamW, $\beta_1=0.9$, $\beta_2=0.999$, $\varepsilon=10^{-8}$ \\
+Learning rate & $2\times10^{-3}$ \\
+Weight decay & $10^{-4}$ (weight matrices only; biases and BN scales exempt) \\
+Gradient clipping & global max-norm $1.0$ \\
+Batch size & 1024 \\
+Loss & class-weighted binary cross-entropy with logits \\
+Class weights & $w_\pm = N/(2N_\pm)$, i.e.\ $\approx20.1$ signal, $\approx0.51$ background \\
+Dropout & $0.2$, Euclidean block only \\
+Early stopping & patience 20 epochs on validation AUC-ROC \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The loss is evaluated in the numerically stable form
+$\max(z,0) - z\,t + \log(1+e^{-|z|})$ rather than by composing a sigmoid with a
+logarithm.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{../plots/curvnet_training.png}
+\caption{Learning curves. Left: training and validation loss, computed with
+identical class weights so the two are directly comparable. Centre: validation
+AUC-ROC with the selected epoch marked. Right: validation AUC-PR, the more
+informative metric at a $2.49\%$ signal fraction.}
+\label{fig:training}
+\end{figure}
+
+The curves show mild but unambiguous overfitting: the training loss falls
+monotonically while the validation loss reaches its minimum near epoch~15 and
+then drifts upward. Ranking metrics are more forgiving than the loss --- both
+validation AUC-ROC and AUC-PR plateau rather than degrade --- which is why
+selection on AUC picks a considerably later epoch (33) than the validation-loss
+minimum would. Neither choice is wrong, but they answer different questions, and
+a practitioner who wants calibrated probabilities rather than a good ranking
+should stop earlier. The gap between the two curves is the natural place to look
+first if the dropout rate or weight decay is retuned.
+
+\subsection{Gradient verification}
+
+The adjoints of Eqs.~\eqref{eq:hyp}--\eqref{eq:sph} are derived by hand. Writing
+$\mathcal{P}(\bm z)=\varphi(r)\bm z$ with $r=\|\bm z\|$ and $\bm g$ the incoming
+gradient:
+\begin{align}
+\text{hyperbolic:}\quad
+\varphi(r) &= \frac{s\tanh(2r/s)}{r},
+&
+\frac{\partial L}{\partial \bm z} &=
+  \varphi\,\bm g + \varphi'(r)\,\frac{(\bm g\cdot\bm z)}{r}\,\bm z,
+\\
+&\varphi'(r) = \frac{2r\,\mathrm{sech}^2(2r/s) - s\tanh(2r/s)}{r^2},
+& & \nonumber\\[1mm]
+\text{spherical:}\quad
+& &
+\frac{\partial L}{\partial \bm z} &=
+  \frac{\bm g}{r} - \frac{(\bm g\cdot\bm z)}{r^3}\,\bm z .
+\end{align}
+
+\code{curvnet gradcheck} builds a small but structurally complete network (both
+curvatures, batch normalisation, attention, all 13 parameter tensors) and
+compares every analytic gradient with central finite differences. The current
+result is a \textbf{worst relative error of $1.5\times10^{-3}$}, and the check is
+part of the normal workflow rather than a one-off.
+
+Two subtleties make a naive check misreport. Differencing a \code{float32} loss
+resolves changes no smaller than $\sim10^{-7}$, so tensors with small gradients
+need a wider step --- the check therefore adapts $h$ per tensor to target a
+measurable $|L(+h)-L(-h)|$. And coordinates whose gradient is genuinely zero
+(the batch-norm-redundant biases) must be judged against the model-wide gradient
+scale rather than against themselves, or they report a spurious $100\%$ error.
+
+%======================================================================
+\section{Software architecture}
+%======================================================================
+
+\subsection{Module layout}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+File & Responsibility \\
+\midrule
+\code{include/Config.hpp}   & all hyperparameters, manifold splits, process list \\
+\code{src/Data.cxx}         & concurrent ingestion, engineered features, splitting \\
+\code{include/Metal.hpp}    & pure-C\texttt{++} facade over the Metal stack \\
+\code{src/Metal.mm}         & Objective-C\texttt{++} implementation (the only \code{.mm}) \\
+\code{shaders/Params.h}     & parameter blocks shared by C\texttt{++} and Metal \\
+\code{shaders/kernels.metal}& all compute kernels \\
+\code{src/Net.cxx}          & forward, backward, AdamW, gradient check \\
+\code{src/Trainer.cxx}      & staging pipeline and epoch loop \\
+\code{src/Metrics.cxx}      & ROC/PR, Asimov significance \\
+\code{src/GpuBdt.cxx}       & histogram-based gradient boosting in Metal \\
+\code{src/Bdt.cxx}          & TMVA trees, kept as a CPU cross-check \\
+\code{src/Scores.cxx}       & per-event score persistence, for model comparison \\
+\code{src/Plots.cxx}        & ROOT diagnostics \\
+\code{src/main.cxx}         & command-line interface \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Objective-C\texttt{++} is confined to a single translation unit. Everything else
+is standard C\texttt{++}17 and sees the GPU only through an opaque handle type,
+so the numerical code is readable and testable without Metal knowledge.
+
+\subsection{Concurrency}
+
+Three independent levels, each matched to a real dependency structure rather than
+applied uniformly.
+
+\paragraph{1. Ingestion (I/O-bound).}
+The entry ranges of all four files are cut into $\sim$20k-entry shards and
+consumed by a thread pool under \code{ROOT::EnableThreadSafety}, one \code{TFile}
+handle per thread. Destination rows are pre-assigned from the entry counts, so
+workers write disjoint memory with \emph{no locking at all}. The finiteness
+filter merely marks rows; a single compaction pass after the join removes them.
+Only the branches actually used are enabled, so the 1.3~GB of ntuples are read in
+a few seconds.
+
+\paragraph{2. Batch staging (memory-bound).}
+Training requires a random gather through the design matrix, which is
+cache-hostile. A producer thread performs the gather for upcoming batches into a
+bounded ring of staging buffers while the GPU works on the current one, so the
+scattered reads never sit on the critical path. The ring is a standard
+condition-variable producer/consumer with a free list and a ready list.
+
+\paragraph{3. GPU dispatch (compute-bound).}
+This is the level that mirrors the architecture. The three manifold branches
+consume the same input and write \emph{disjoint column ranges} of the same output
+buffer, so they carry no mutual dependency. They are encoded into a single
+\code{MTLComputeCommandEncoder} created with \code{MTLDispatchTypeConcurrent},
+which permits the GPU scheduler to overlap them. The same is done for the three
+projections, for their three backward kernels, and for the AdamW updates across
+all 13 parameter tensors.
+
+\subsection{Metal implementation}
+
+\paragraph{Runtime shader compilation.}
+Shaders are compiled at run time from \code{shaders/kernels.metal} via
+\code{newLibraryWithSource:}. This is a deliberate choice: the offline
+\code{metal} compiler is an optional Xcode component
+(\code{xcodebuild -downloadComponent MetalToolchain}) and is frequently absent
+--- it was absent on the development machine --- whereas the runtime compiler
+ships with the operating system. The build therefore has no dependency on it.
+\code{shaders/Params.h} is textually prepended to the source and
+\code{\#include}d by the C\texttt{++} side, so the two views of every parameter
+struct cannot drift apart.
+
+\paragraph{Unified memory.}
+Every buffer is allocated \code{MTLResourceStorageModeShared}, so
+\code{Context::host()} returns a directly addressable CPU pointer. There are no
+staging copies and no explicit host/device transfers anywhere in the package.
+This is what makes the CPU-side operations below essentially free.
+
+\paragraph{Division of labour.}
+Forward and backward run entirely in kernels. Two small operations stay on the
+CPU for good reasons: the global gradient norm needed for clipping (an 11k-element
+reduction over shared memory, which avoids an atomic reduction and a second
+kernel launch), and the five-parameter attention softmax and its Jacobian. The
+AdamW update itself is a GPU kernel.
+
+\paragraph{Kernel inventory.}
+\code{linear\_fwd}, \code{linear\_bwd\_dx}, \code{linear\_bwd\_dw},
+\code{bias\_bwd}; \code{bn\_stats}, \code{bn\_apply}, \code{bn\_bwd\_stats},
+\code{bn\_bwd\_apply}; \code{hyp\_fwd}, \code{hyp\_bwd}, \code{sph\_fwd},
+\code{sph\_bwd}; \code{relu\_fwd}, \code{relu\_bwd}, \code{dropout\_fwd},
+\code{dropout\_bwd}; \code{enh\_fwd}, \code{enh\_bwd}; \code{bce\_logits},
+\code{sigmoid\_out}, \code{adamw}, \code{fill}. Reduction kernels use fully
+populated 256-lane threadgroups. Fast math is disabled so gradient checks are
+reproducible. Dropout masks come from a counter-based hash of the element index,
+so they are stateless and reproducible for a given seed.
+
+%======================================================================
+\section{Results}
+%======================================================================
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{../plots/curvnet.png}
+\caption{Performance on the held-out test split. Top row: ROC, precision-recall
+against the $2.49\%$ prior, and the classifier output for signal and total
+background. Bottom row: output by process, selection efficiencies, and the
+Asimov significance scan.}
+\label{fig:summary}
+\end{figure}
+
+\subsection{Classification}
+
+Training ran for 53 epochs at $\approx1.4$~s/epoch on an Apple M3~Pro (14-core
+GPU) before early stopping; the model selected on validation is from epoch~33.
+
+\begin{center}
+\begin{tabular}{lcc}
+\toprule
+Metric & Validation (selection) & \textbf{Test (reported)} \\
+\midrule
+AUC-ROC   & 0.9720 & \textbf{0.9713} \\
+AUC-PR    & --     & \textbf{0.5505} \\
+Accuracy  & --     & 0.8920 \\
+Precision & --     & 0.1804 \\
+Recall    & --     & 0.9414 \\
+Youden $J$& --     & 0.8322 at threshold 0.5477 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The test AUC sits $0.0007$ \emph{below} the validation AUC that selected the
+model. That ordering is the point of the three-way split: it is what an honest
+held-out estimate looks like, and the gap is a direct measure of the selection
+bias that a two-way protocol would have absorbed into the quoted result.
+
+For reference, the study these numbers are compared against reports AUC-ROC
+$0.9477$ and AUC-PR $0.3636$ for its best model at 10{,}182 parameters. As
+Sec.~\ref{sec:sentinel} argues and the ablation below confirms, the difference is
+attributable to preprocessing rather than to architecture.
+
+Figure~\ref{fig:summary} summarises the trained model. Beyond the scalar
+metrics, the by-process panel carries the most physics: $ZZ\to4\ell$ collapses to
+the far left while ggH and $WH$ extend well into the signal region. The network
+separates VBF from the continuum almost perfectly and from other Higgs production
+only partially --- the expected outcome, since ggH and $WH$ differ from VBF in
+jet topology rather than in the four-lepton system. Any further gain must come
+from jet-level information.
+
+\subsection{Benchmark: five classifiers, one pipeline}
+\label{sec:benchmark}
+
+Every model below is trained on the same 598{,}887 training events, selected on
+the same 149{,}721 validation events, evaluated on the same 249{,}535 test
+events, with the same standardisation, the same curvature-aware embedding and the
+same class rebalancing. Every one runs on the GPU. The three headline models are
+curvature-aware throughout; the two flat networks are retained only as ablation
+controls.
+
+\begin{table}[h]
+\centering
+\caption{Held-out test performance, all models on curvature-aware embedded
+features. Timings are on an Apple M3~Pro (14-core GPU) and include training only.}
+\label{tab:bench}
+\begin{tabular}{llrrrrr}
+\toprule
+Model & Geometry & Params & AUC-ROC & AUC-PR & Accuracy & Time \\
+\midrule
+QE-PM manifold      & manifold, 2 layers & 11{,}010 & 0.9701 & \textbf{0.5365} & 0.8916 & 98~s \\
+Deep manifold DNN   & manifold, 4 layers & 48{,}454 & 0.9699 & 0.5318 & 0.8901 & 142~s \\
+GBDT (Metal)        & manifold inputs    & 400 trees & 0.9700 & 0.5306 & 0.8835 & \textbf{9.7~s} \\
+\midrule
+\multicolumn{7}{l}{\textit{ablation controls (curvature switched off)}}\\
+Flat network, shallow & flat & 11{,}010 & 0.9700 & 0.5301 & 0.8795 & 63~s \\
+Flat network, deep    & flat & 48{,}454 & \textbf{0.9705} & 0.5339 & 0.8862 & 155~s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{../plots/curvnet_comparison.png}
+\caption{All five classifiers on the held-out test split. Left: ROC on a
+logarithmic false-positive axis --- on a linear axis five curves within $0.0006$
+of one another are a single line, and the region that matters for a rare signal
+is $\mathrm{FPR}<10^{-2}$. Centre: precision-recall. Right: Asimov significance
+against signal efficiency, which unlike the cut value is comparable across models
+with different output conventions.}
+\label{fig:comparison}
+\end{figure}
+
+\paragraph{The headline result is that they are all the same.}
+The five AUC-ROC values span $0.9699$ to $0.9705$, a range of $0.0006$. Curvature
+does not beat flat; four layers do not beat two; a network does not beat boosted
+trees; and quadrupling the parameter count changes nothing. On this feature set
+the problem is saturated and the choice of classifier is not where the remaining
+performance lives.
+
+\paragraph{The boosted trees are fourteen times faster.}
+The Metal GBDT reaches the same discrimination as the networks in $9.7$~s against
+$98$--$155$~s, and against $136$~s for the same ensemble trained by TMVA on the
+CPU. For an analysis that needs to be re-run per systematic variation, that ratio
+matters more than the fourth decimal place of an AUC.
+
+\subsection{Does the curvature-aware embedding help? No.}
+\label{sec:embedablation}
+
+Section~\ref{sec:embed} maps every input onto $\mathcal{E}\times\mathcal{H}\times
+\mathcal{S}$ before any model sees it. Running the identical pipeline with
+\code{-{}-no-embed} isolates what that mapping costs:
+
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+ & \multicolumn{2}{c}{AUC-ROC} & \multicolumn{2}{c}{AUC-PR} \\
+Model & embedded & raw & embedded & raw \\
+\midrule
+QE-PM manifold & 0.9701 & \textbf{0.9713} & 0.5365 & \textbf{0.5505} \\
+GBDT (Metal)   & 0.9700 & \textbf{0.9715} & 0.5306 & \textbf{0.5477} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The embedding costs $\approx0.0014$ in AUC-ROC and $\approx0.015$ in AUC-PR, and
+it does so consistently for a network and for a tree ensemble alike. Two
+mechanisms explain it, and both are structural rather than incidental:
+
+\begin{enumerate}[leftmargin=1.8em]
+\item \textbf{The spherical projection discards a magnitude that is physically
+  meaningful.} Normalising the 13-dimensional angular block to unit length keeps
+  only its direction. But $\Delta\eta_{jj}$ sits in that block, and the
+  \emph{size} of the rapidity gap is the second most discriminating variable in
+  the whole problem (Fig.~\ref{fig:features}). Dividing it away is not a
+  geometric refinement, it is deletion of the observable's scale.
+\item \textbf{The hyperbolic projection compresses the energy hierarchy it was
+  chosen to represent.} The $\tanh$ in Eq.~\eqref{eq:hyp} saturates, so the
+  high-$m_{jj}$ tail --- exactly the VBF-enriched region --- is squashed towards
+  the ball boundary and separated events are brought closer together.
+\end{enumerate}
+
+This is worth stating plainly because it runs against the motivating hypothesis.
+Requiring all models to be curvature-aware makes the comparison
+architecture-neutral, which is what it was for; it does not make them better. The
+geometry is defensible as a \emph{representation} --- it is bounded, it respects
+the angular and multiplicative structure of the observables --- but on this
+dataset the information it removes outweighs the structure it imposes.
+
+\subsection{Ablation: does curvature inside the network help?}
+
+Restricting attention to the geometric question at fixed width and parameter
+count, on raw (unembedded) features, 60 epochs, one seed:
+
+\begin{center}
+\begin{tabular}{lcccc}
+\toprule
+Architecture & Flag & AUC-ROC & AUC-PR & Accuracy \\
+\midrule
+Euclidean            & \code{-{}-arch euclidean} & 0.9716 & 0.5483 & 0.8965 \\
+Product manifold     & \code{-{}-arch pm}        & \textbf{0.9719} & \textbf{0.5517} & 0.8851 \\
+${}+{}$ attention    & \code{-{}-arch qe-pm}     & 0.9718 & 0.5511 & 0.8798 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Manifold layers come out marginally ahead of flat ones --- the direction the
+reference study reports --- but by $+0.0003$ AUC-ROC ($+0.03\%$), an order of
+magnitude below the reported $+0.31\%$, and the attention enhancement does not
+improve on the plain manifold at all.
+
+\paragraph{None of these differences survives a single seed.}
+This applies to the whole of Table~\ref{tab:bench}. Establishing any ordering
+would require repeating each configuration over several \code{-{}-seed} values and
+comparing the spread against the gap; the package makes that a one-line loop, and
+until it is run the honest statement is that all five classifiers perform
+equivalently. Two effects \emph{are} larger than that noise and reproducible
+across model families: the embedding penalty of
+Sec.~\ref{sec:embedablation}, and the sentinel-handling gain of
+Sec.~\ref{sec:sentinel}, which alone accounts for the entire difference between
+these numbers and the published AUC-ROC of $0.9477$.
+
+\paragraph{What this says about the original claim.}
+The reference study's thesis is that curvature-aware geometry improves rare-signal
+classification. This implementation reproduces its architecture faithfully,
+verifies every gradient, applies the geometry more aggressively than the study
+does --- to the inputs of every model, trees included --- and finds the effect to
+be at best marginal inside the network and actively harmful when applied to the
+inputs. A practitioner choosing where to spend effort on this problem should fix
+the missing-jet treatment first, pick the fastest model second, and treat the
+manifold as a modelling choice to be tested rather than assumed.
+
+%======================================================================
+\section{Discovery significance}
+%======================================================================
+
+The trained score feeds an Asimov scan. Without a background systematic this is
+\begin{equation}
+Z = \sqrt{2\bigl[(s+b)\ln(1+s/b) - s\bigr]},
+\end{equation}
+and with a relative systematic $\sigma_b$ on the background it uses the
+Gaussian-constrained-nuisance form of Cowan, Cranmer, Gross \& Vitells (2011),
+Eq.~(20):
+\begin{equation}
+Z = \sqrt{2\left[(s+b)\ln\frac{(s+b)(b+\sigma_b^2b^2)}{b^2+(s+b)\sigma_b^2b^2}
+    - \frac{b^2}{\sigma_b^2b^2}\ln\!\left(1+\frac{\sigma_b^2b^2 s}{b(b+\sigma_b^2b^2)}\right)\right]}.
+\end{equation}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{../plots/curvnet_significance.png}
+\caption{Significance for every method. Left: $Z$ against the cut on the
+classifier output --- the boosted trees sit on a visibly different curve here
+purely because their score distribution differs, which is why this axis should
+not be used to compare methods. Centre: the same $Z$ against signal efficiency,
+which is convention-free and shows the five methods to be equivalent. Right: the
+underlying profile-likelihood test statistic $q_0 = Z^2$ on a logarithmic scale.}
+\label{fig:sigcompare}
+\end{figure}
+
+\subsection{Two cautions on interpretation}
+
+\paragraph{Normalisation is the user's responsibility.}
+\code{f\_weight} is the stored generator weight. Summed over the sample it gives
+$\approx3$ signal and $\approx690$ background events, which is \emph{not} a
+physical yield at any particular luminosity. CurvNet multiplies it by
+\code{-{}-lumi-scale} (default 1) and prints the resulting inclusive $S$ and $B$
+so the working point is explicit. \textbf{Set \code{-{}-lumi-scale} so those
+yields match the target luminosity before quoting an absolute $Z$.} The
+\emph{relative} gain from cutting on the classifier is invariant to this choice;
+the absolute $Z$ is not.
+
+\paragraph{The optimum may sit at the scan boundary.}
+With the default normalisation, $Z$ rises monotonically to the tightest cut the
+scan retains, and the reported ``best'' point is simply where $B$ first exceeds
+\code{minBkg} $=0.5$ expected events. That is the edge of the valid region, not
+an interior maximum, and the Asimov approximation is outside its regime at such
+small yields. Both the console output and the significance panel flag this
+explicitly when it occurs.
+
+%======================================================================
+\section{User manual}
+%======================================================================
+
+\subsection{Requirements}
+
+ROOT 6 with development headers, CMake $\geq$ 3.20, an Apple-silicon Mac with
+Metal, and Xcode command-line tools. The Metal \emph{offline} toolchain is
+\emph{not} required. No Python, and no machine-learning framework.
+
+\subsection{Build}
+
+\begin{lstlisting}[style=sh]
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j8
+\end{lstlisting}
+
+\subsection{Modes}
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+Mode & Purpose \\
+\midrule
+\code{gradcheck}    & verify every analytic gradient against finite differences \\
+\code{features}     & per-feature separation power and univariate AUC \\
+\code{train}        & train a network, evaluate on test, then scan significance \\
+\code{bdt}          & train gradient-boosted decision trees on the GPU \\
+\code{bdt-tmva}     & the same ensemble in TMVA on the CPU, as a cross-check \\
+\code{compare}      & overlay saved models on one set of axes \\
+\code{significance} & reload a checkpoint and scan only \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Typical session}
+
+\begin{lstlisting}[style=sh]
+# 1. confirm the gradients are correct on this machine
+./build/curvnet gradcheck
+
+# 2. inspect the inputs
+./build/curvnet features --data ..
+
+# 3. train, with every diagnostic plot
+./build/curvnet train --data .. --epochs 150 \
+                      --ckpt curvnet_pm.bin --plots curvnet
+
+# 4. re-scan significance at a realistic luminosity, without retraining
+./build/curvnet significance --data .. --ckpt curvnet_pm.bin \
+                             --lumi-scale 137 --syst 0.10 --plots curvnet_lumi
+
+# 5. ablation over architectures
+for A in euclidean pm qe-pm; do
+  ./build/curvnet train --data .. --arch $A --epochs 60 --ckpt ab_$A.bin
+done
+
+# 6. full benchmark: three networks and boosted trees, then overlay
+./build/curvnet train --data .. --arch qe-pm --scores sc_qepm.root --label "QE-PM (Metal)"
+./build/curvnet train --data .. --arch dnn   --scores sc_dnn.root  --label "Deep NN (Metal)"
+./build/curvnet train --data .. --arch euclidean --scores sc_euc.root --label "Euclidean (Metal)"
+./build/curvnet bdt   --data .. --trees 400 --scores sc_bdt.root  --label "GBDT (TMVA)"
+./build/curvnet compare --compare sc_qepm.root --compare sc_dnn.root \
+                        --compare sc_euc.root --compare sc_bdt.root --plots curvnet
+
+# 7. a proper seed study, which the results above still lack
+for S in 1 2 3 4 5; do
+  ./build/curvnet train --data .. --seed $S --scores sc_seed$S.root --label "seed $S"
+done
+\end{lstlisting}
+
+\subsection{Options}
+
+\begin{longtable}{lp{10.4cm}}
+\toprule
+Option & Meaning \\
+\midrule
+\endhead
+\multicolumn{2}{l}{\textit{Data}}\\
+\code{-{}-data DIR}        & directory holding \code{4e/} and \code{4mu/} (default \code{..}) \\
+\code{-{}-channel NAME}    & \code{4e} or \code{4mu} (default \code{4mu}) \\
+\code{-{}-with-tth}        & include the $t\bar tH$ sample (excluded by default) \\
+\code{-{}-sentinel MODE}   & \code{indicator} (default) or \code{raw}; see Sec.~\ref{sec:sentinel} \\
+\code{-{}-max-events N}    & cap entries per process, for smoke tests \\
+\code{-{}-threads N}       & ingestion threads (default: all cores) \\
+\midrule
+\multicolumn{2}{l}{\textit{Ablation}}\\
+\code{-{}-arch NAME}       & \code{qe-pm} (default), \code{pm}, \code{dnn} (deep manifold), \code{euclidean} or \code{flat} (flat ablation controls). Presets \code{-{}-lambda}; pass \code{-{}-lambda} after it to override \\
+\code{-{}-layers SPEC}     & explicit widths: \code{128,64,32} for a flat network, or \code{24:28:16,16:16:16} for explicit $d_E$:$d_H$:$d_S$ splits \\
+\code{-{}-no-qi}           & drop the five engineered observables from the inputs \\
+\code{-{}-no-embed}        & skip the shared curvature-aware input embedding \\
+\midrule
+\multicolumn{2}{l}{\textit{Model and training}}\\
+\code{-{}-epochs N}        & maximum epochs (default 150) \\
+\code{-{}-batch N}         & batch size (default 1024) \\
+\code{-{}-lr X}            & AdamW learning rate (default $2\times10^{-3}$) \\
+\code{-{}-lambda X}        & enhancement strength (default 0.005; 0 disables) \\
+\code{-{}-dropout X}       & dropout on the Euclidean block (default 0.2) \\
+\code{-{}-seed N}          & RNG seed \\
+\code{-{}-ckpt PATH}       & checkpoint file (default \code{curvnet.bin}) \\
+\midrule
+\multicolumn{2}{l}{\textit{Significance}}\\
+\code{-{}-lumi-scale X}    & multiplies the stored generator weights (default 1) \\
+\code{-{}-syst X}          & relative background systematic (default 0.10) \\
+\midrule
+\multicolumn{2}{l}{\textit{Boosted trees} (mode \code{bdt})}\\
+\code{-{}-trees N}         & number of boosting steps (default 400) \\
+\code{-{}-depth N}         & maximum tree depth (default 4) \\
+\code{-{}-shrinkage X}     & gradient-boost learning rate (default 0.10) \\
+\code{-{}-bins N}          & quantile bins per feature (default 64) \\
+\midrule
+\multicolumn{2}{l}{\textit{Output}}\\
+\code{-{}-plots PREFIX}    & write all diagnostic plots with this prefix \\
+\code{-{}-scores PATH}     & save per-event test scores for later comparison \\
+\code{-{}-label NAME}      & model name used in comparison legends \\
+\code{-{}-compare PATH}    & add a saved score file to the comparison (repeatable) \\
+\bottomrule
+\end{longtable}
+
+\subsection{Outputs}
+
+With \code{-{}-plots PREFIX} the package writes, in PDF, PNG and ROOT form, into a
+\code{plots/} directory. Canvases are created at twice their nominal size so the
+rasterised PNGs are sharp on a Retina display; the PDFs are vector and resolution
+independent.
+
+\begin{center}
+\begin{tabular}{ll}
+\toprule
+File & Contents \\
+\midrule
+\code{PREFIX\_features.*} & input-feature distributions, signal vs background \\
+\code{PREFIX\_network.*}  & trained architecture diagram \\
+\code{PREFIX\_training.*} & learning curves and model selection \\
+\code{PREFIX.*}           & ROC, PR, output, per-process, efficiencies, significance \\
+\code{PREFIX\_comparison.*}& several models overlaid (mode \code{compare}) \\
+\code{PREFIX\_significance.*}& per-method $Z$ and likelihood ratio (mode \code{compare}) \\
+\code{PREFIX\_geometry.*}  & the shared curvature-aware feature partition \\
+\code{PREFIX\_method\_bdt.*}& trees, feature importance and boosting trace \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The \code{.root} files contain every histogram, graph and canvas as named
+objects, so any panel can be reopened, restyled or overlaid interactively without
+rerunning the training. The checkpoint written by \code{-{}-ckpt} stores all
+parameters and the batch-norm running statistics, and reloading reproduces scores
+exactly.
+
+\subsection{Extending the package}
+
+\begin{itemize}[leftmargin=1.6em]
+\item \textbf{New input variables}: add the branch in \code{Reader::bind}, extend
+  \code{featureNames} and \code{inputDim} in \code{Data.cxx}, and write the value
+  into the row in the ingestion loop. Nothing else changes.
+\item \textbf{Different geometry}: \code{ModelConfig::layers} takes an arbitrary
+  list of $[d_E,d_H,d_S]$ splits; setting $d_H=d_S=0$ recovers a plain MLP.
+  Curvatures are \code{kappaH} and \code{kappaS}.
+\item \textbf{A new manifold}: add a forward/backward kernel pair to
+  \code{kernels.metal} following the pattern of \code{sph\_fwd}/\code{sph\_bwd},
+  dispatch it in \code{Model::forwardLayer} and \code{backwardLayer}, and confirm
+  it with \code{gradcheck} before trusting any result.
+\item \textbf{Multi-class}: widen the output layer and replace
+  \code{bce\_logits} with a softmax cross-entropy kernel.
+\end{itemize}
+
+\subsection{Reproducibility notes}
+
+Ingestion order is deterministic given the shard layout, and the split is
+controlled by \code{DataConfig::splitSeed} independently of the training seed, so
+changing \code{-{}-seed} varies initialisation and batch order while holding the
+data partition fixed --- which is what one wants for a seed study. Dropout is a
+stateless hash of the element index and step, so a run is reproducible without
+storing RNG state. Fast math is disabled in the shaders.
+
+\end{document}

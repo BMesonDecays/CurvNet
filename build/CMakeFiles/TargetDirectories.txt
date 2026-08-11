@@ -1,0 +1,3 @@
+/Users/ab/Documents/05.FlavorPhysics/Classifier/CurvNet/build/CMakeFiles/curvnet.dir
+/Users/ab/Documents/05.FlavorPhysics/Classifier/CurvNet/build/CMakeFiles/edit_cache.dir
+/Users/ab/Documents/05.FlavorPhysics/Classifier/CurvNet/build/CMakeFiles/rebuild_cache.dir
